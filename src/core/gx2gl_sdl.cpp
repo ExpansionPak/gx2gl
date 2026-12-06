@@ -33,10 +33,54 @@ typedef struct {
     int swap_interval;
     int automatic_drc_enabled;
     int default_target_drc;
+    int procui_callbacks_registered;
     gl_context_t *context;
 } GX2GLSdlState;
 
 static GX2GLSdlState g_gx2gl_sdl;
+
+/*
+ * Foreground tracking.
+ *
+ * When the HOME Menu opens, or the app is closed from it, ProcUI releases the
+ * foreground and WHBGfx frees the TV/DRC colour, depth and scan buffers. Any GX2
+ * call that touches them after that (GX2CopyColorBufferToScanBuffer,
+ * GX2SwapScanBuffers, GX2DrawDone on a half-built frame...) hangs the console.
+ * gx2gl keeps a frame open between Present() calls, so it must not try to
+ * finish that frame while in the background, and in particular not during the
+ * cleanup that runs after WHBProcIsRunning() returns false on exit.
+ *
+ * Kept outside GX2GLSdlState so a library unload/reload cannot reset it while
+ * ProcUI still has the callbacks registered.
+ */
+static volatile int g_gx2gl_has_foreground = 1;
+
+static uint32_t gx2gl_procui_acquired(void *)
+{
+    g_gx2gl_has_foreground = 1;
+    return 0;
+}
+
+static uint32_t gx2gl_procui_released(void *)
+{
+    g_gx2gl_has_foreground = 0;
+    return 0;
+}
+
+static int gx2gl_has_foreground(void)
+{
+    return g_gx2gl_has_foreground != 0;
+}
+
+static void gx2gl_register_procui_callbacks(void)
+{
+    if (g_gx2gl_sdl.procui_callbacks_registered) return;
+    /* Only flips a flag, so the order relative to WHBGfx's callbacks
+     * (also priority 100) does not matter. */
+    ProcUIRegisterCallback(PROCUI_CALLBACK_ACQUIRE, gx2gl_procui_acquired, NULL, 100);
+    ProcUIRegisterCallback(PROCUI_CALLBACK_RELEASE, gx2gl_procui_released, NULL, 100);
+    g_gx2gl_sdl.procui_callbacks_registered = 1;
+}
 
 static int gx2gl_whb_graphics_initialized(void)
 {
@@ -113,6 +157,7 @@ static int gx2gl_ensure_graphics_ready(void)
         }
         GX2SetSwapInterval((uint32_t)g_gx2gl_sdl.swap_interval);
         g_gx2gl_sdl.gfx_ready = 1;
+        gx2gl_register_procui_callbacks();
     }
 
     if (!g_gx2gl_sdl.mem_ready) {
@@ -134,6 +179,15 @@ static void gx2gl_finish_frame(void)
 {
     if (!g_gx2gl_sdl.frame_active) return;
 
+    if (!gx2gl_has_foreground()) {
+        /* WHBGfx already freed the buffers this frame was drawing into.
+         * Drop it instead of submitting it, or GX2 waits forever. */
+        g_gx2gl_sdl.frame_drc_active = 0;
+        g_gx2gl_sdl.frame_tv_active = 0;
+        g_gx2gl_sdl.frame_active = 0;
+        return;
+    }
+
     if (g_gx2gl_sdl.frame_drc_active) {
         WHBGfxFinishRenderDRC();
         g_gx2gl_sdl.frame_drc_active = 0;
@@ -152,6 +206,7 @@ int GX2GL_BeginFrame(void)
 
     if (g_gx2gl_sdl.frame_active) return 0;
     if (gx2gl_ensure_graphics_ready() != 0) return -1;
+    if (!gx2gl_has_foreground()) return -1;
 
     target = gx2gl_default_render_target();
     if (target == GX2GL_RENDER_TARGET_NONE) return -1;
@@ -171,7 +226,7 @@ int GX2GL_BeginFrame(void)
 
 int GX2GL_EndFrame(void)
 {
-    if (g_gl_context) _gl_Flush();
+    if (g_gl_context && gx2gl_has_foreground()) _gl_Flush();
     gx2gl_finish_frame();
     return 0;
 }
@@ -280,6 +335,7 @@ int GX2GL_Present(void)
 
     gx2gl_init_defaults();
     if (!g_gl_context || g_gx2gl_sdl.library_refs <= 0) return -1;
+    if (!gx2gl_has_foreground()) return -1;
     if (GX2GL_BeginFrame() != 0) return -1;
 
     _gl_Flush();
@@ -355,6 +411,7 @@ int GX2GL_CopyToDRC(void)
     gx2gl_init_defaults();
     if (!g_gl_context || g_gx2gl_sdl.library_refs <= 0) return -1;
     if (gx2gl_ensure_graphics_ready() != 0) return -1;
+    if (!gx2gl_has_foreground()) return -1;
     return GX2GL_MirrorTVToDRC();
 }
 
