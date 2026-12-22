@@ -2582,6 +2582,7 @@ void gl_bind_program_fetch_shader(void) {
     }
 
     gx2r = gl_buffer_get_gx2r_buffer(state.buffer);
+    gl_buffer_mark_draw_use(state.buffer);
     if (!gx2r || !gx2r->buffer) {
       WiiU_Log("gx2gl: attribute %u (%s) references invalid buffer %u; skipping.", slot,
                reflection->name ? reflection->name : "<unnamed>", state.buffer);
