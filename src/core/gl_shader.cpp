@@ -3835,6 +3835,20 @@ static void update_private_fragment_uniform(GLProgram *prog) {
 
 }
 
+/* CB_SHADER_CONTROL's low bits enable render targets 0-7. CafeGLSL sets
+ * it to 3 (targets 0 and 1) for any shader with two or more color outputs,
+ * so a third output (deferred shading G-buffers: position, normal, albedo)
+ * was never written. Enable every target the shader exports to
+ * (cb_shader_mask has four bits per target). */
+static void enable_exported_render_targets(GX2PixelShader *ps) {
+  uint32_t targets = 0;
+  for (uint32_t i = 0; i < 8; ++i) {
+    if ((ps->regs.cb_shader_mask >> (4u * i)) & 0xFu) targets |= 1u << i;
+  }
+  if (!targets) targets = 1u;
+  ps->regs.cb_shader_control = (ps->regs.cb_shader_control & ~0xFFu) | targets;
+}
+
 void gl_bind_shaders(void) {
   if (!g_gl_context) return;
   GLuint prog_id = g_gl_context->bound_program;
@@ -3866,7 +3880,10 @@ void gl_bind_shaders(void) {
     g_shader_mode_valid = true;
   }
   if (prog->group->vertexShader) GX2SetVertexShader(prog->group->vertexShader);
-  if (prog->group->pixelShader) GX2SetPixelShader(prog->group->pixelShader);
+  if (prog->group->pixelShader) {
+    enable_exported_render_targets(prog->group->pixelShader);
+    GX2SetPixelShader(prog->group->pixelShader);
+  }
   if (shader_mode == GX2_SHADER_MODE_UNIFORM_BLOCK ||
       shader_mode == GX2_SHADER_MODE_GEOMETRY_SHADER) {
     GX2Invalidate(GX2_INVALIDATE_MODE_SHADER, NULL, 0xFFFFFFFFu);
