@@ -31,6 +31,12 @@ typedef struct {
   GLbitfield mapped_access_flags;
   GLintptr mapped_offset;
   GLsizeiptr mapped_length;
+
+  /* Bytes with data in them when a draw last used the buffer: queued draws
+   * may still read those, so glBufferSubData() doesn't overwrite them in
+   * place (gl_buffer_mark_draw_use()). Empty when lo >= hi. */
+  GLintptr written_lo, written_hi;
+  GLintptr drawn_lo, drawn_hi;
 } GLBuffer;
 
 static GLBuffer g_buffers[MAX_BUFFERS];
@@ -611,10 +617,23 @@ void _gl_BufferData(GLenum target, GLsizeiptr size, const GLvoid *data,
   buf->raw_buffer = new_raw;
   buf->raw_owned = new_raw_owned;
   reset_mapping_state(buf);
+  buf->drawn_lo = buf->drawn_hi = 0;
+  buf->written_lo = 0;
+  buf->written_hi = data ? size : 0;
 
   if (size > 0 && !sync_raw_range(buf, 0, size)) {
     _gl_set_error(GL_OUT_OF_MEMORY);
   }
+}
+
+static void note_written(GLBuffer *buf, GLintptr offset, GLsizeiptr size) {
+  if (buf->written_lo >= buf->written_hi) {
+    buf->written_lo = offset;
+    buf->written_hi = offset + size;
+    return;
+  }
+  if (offset < buf->written_lo) buf->written_lo = offset;
+  if (offset + size > buf->written_hi) buf->written_hi = offset + size;
 }
 
 void _gl_BufferSubData(GLenum target, GLintptr offset, GLsizeiptr size,
@@ -648,8 +667,39 @@ void _gl_BufferSubData(GLenum target, GLintptr offset, GLsizeiptr size,
   if (size == 0) return;
 
   memcpy(buf->shadow + offset, data, (size_t)size);
+
+  /* Writing bytes a queued draw still has to read: every glyph of
+   * LearnOpenGL's text rendering writes the same 96 bytes and draws, and
+   * every draw showed the last glyph. Move the buffer to new storage,
+   * as glBufferData does, and leave the old one to the queued draws. */
+  if (buf->drawn_lo < buf->drawn_hi && offset < buf->drawn_hi &&
+      buf->drawn_lo < offset + size) {
+    GX2RBuffer new_raw;
+    if (create_gx2r_buffer(&new_raw, buf->size, kRawBufferFlags)) {
+      destroy_gx2r_buffer(&buf->raw_buffer, &buf->raw_owned);
+      buf->raw_buffer = new_raw;
+      buf->raw_owned = true;
+      buf->drawn_lo = buf->drawn_hi = 0;
+      if (!sync_raw_range(buf, 0, buf->size)) _gl_set_error(GL_OUT_OF_MEMORY);
+      note_written(buf, offset, size);
+      return;
+    }
+  }
+  note_written(buf, offset, size);
   if (!sync_raw_range(buf, offset, size)) {
     _gl_set_error(GL_OUT_OF_MEMORY);
+  }
+}
+
+void gl_buffer_mark_draw_use(GLuint id) {
+  GLBuffer *buf = get_buffer(id);
+  if (!buf || buf->written_lo >= buf->written_hi) return;
+  if (buf->drawn_lo >= buf->drawn_hi) {
+    buf->drawn_lo = buf->written_lo;
+    buf->drawn_hi = buf->written_hi;
+  } else {
+    if (buf->written_lo < buf->drawn_lo) buf->drawn_lo = buf->written_lo;
+    if (buf->written_hi > buf->drawn_hi) buf->drawn_hi = buf->written_hi;
   }
 }
 

@@ -52,6 +52,8 @@ void *gl_buffer_get_uniform_block_data(GLuint buffer, GLintptr offset,
                                        GLsizeiptr size);
 GLsizeiptr gl_buffer_get_size(GLuint buffer);
 GX2RBuffer *gl_buffer_get_gx2r_buffer(GLuint buffer);
+/* A draw was queued that reads the buffer (see glBufferSubData). */
+void gl_buffer_mark_draw_use(GLuint buffer);
 
 #ifdef __cplusplus
 }
